@@ -6,6 +6,7 @@ from datasette.plugins import pm
 from datasette_test import Datasette, actor_cookie
 from datasette_secrets import get_secret, Secret, startup, get_config
 import pytest
+import re
 from unittest.mock import ANY
 
 TEST_ENCRYPTION_KEY = "-LujHtwFWGaBpznrV1zduoZBmCnMOW7J0H5hmeXgAVo="
@@ -125,21 +126,26 @@ async def test_permissions(ds, path, verb, data, user):
     if data:
         kwargs["data"] = data
     response = await method(path, **kwargs)
+    menu_link = re.search(
+        r'<a href="/-/secrets"[^>]*>Manage secrets</a>', response.text
+    )
     if user == "admin":
-        assert response.status_code != 403
-        # And check they have the menu item too
-        assert '<a href="/-/secrets">Manage secrets</a>' in response.text
+        assert response.status_code == 200
+        assert menu_link
     else:
         assert response.status_code == 403
-        assert '<a href="/-/secrets">Manage secrets</a>' not in response.text
+        assert not menu_link
 
 
 @pytest.mark.asyncio
 async def test_set_secret(ds, use_actors_plugin):
     cookies = {"ds_actor": actor_cookie(ds, {"id": "admin"})}
     get_response = await ds.client.get("/-/secrets/EXAMPLE_SECRET", cookies=cookies)
-    csrftoken = get_response.cookies["ds_csrftoken"]
-    cookies["ds_csrftoken"] = csrftoken
+    assert 'type="submit" value="Add secret"' in get_response.text
+    assert re.search(r"<textarea [^>]*required[^>]*></textarea>", get_response.text)
+    # Older Datasette versions set a CSRF cookie.
+    csrftoken = get_response.cookies.get("ds_csrftoken", "")
+    cookies.update(get_response.cookies)
     post_response = await ds.client.post(
         "/-/secrets/EXAMPLE_SECRET",
         cookies=cookies,
@@ -177,16 +183,27 @@ async def test_set_secret(ds, use_actors_plugin):
     # Check that the listing is as expected, including showing the actor username
     response = await ds.client.get("/-/secrets", cookies=cookies)
     assert response.status_code == 200
-    assert "EXAMPLE_SECRET" in response.text
+    assert "<table" not in response.text
+    assert 'href="/-/secrets/EXAMPLE_SECRET"' in response.text
+    assert 'id="saved-secrets"' in response.text
+    assert 'id="unset-secrets"' not in response.text
     assert "new-note" in response.text
+    assert "new-secret-value" not in response.text
+    assert "Version 1" in response.text
+    assert rows[0]["updated_at"] in response.text
 
     if hasattr(ds, "actors_from_ids"):
-        assert "<td>ADMIN</td>" in response.text
+        assert "by ADMIN" in response.text
     else:
         # Pre 1.0, so can't use that mechanism
-        assert "<td>admin</td>" in response.text
+        assert "by admin" in response.text
 
     # Now let's edit it
+    edit_response = await ds.client.get("/-/secrets/EXAMPLE_SECRET", cookies=cookies)
+    assert 'type="submit" value="Update secret"' in edit_response.text
+    assert 'value="new-note"' in edit_response.text
+    assert "new-secret-value" not in edit_response.text
+    assert not re.search(r"<textarea [^>]*required", edit_response.text)
     post_response2 = await ds.client.post(
         "/-/secrets/EXAMPLE_SECRET",
         cookies=cookies,
@@ -225,8 +242,8 @@ async def test_get_secret(ds, monkeypatch):
     # First set it manually
     cookies = {"ds_actor": actor_cookie(ds, {"id": "admin"})}
     get_response = await ds.client.get("/-/secrets/EXAMPLE_SECRET", cookies=cookies)
-    csrftoken = get_response.cookies["ds_csrftoken"]
-    cookies["ds_csrftoken"] = csrftoken
+    csrftoken = get_response.cookies.get("ds_csrftoken", "")
+    cookies.update(get_response.cookies)
     db = get_internal_database(ds)
     # Reset state
     await db.execute_write(
@@ -273,11 +290,12 @@ async def test_get_secret(ds, monkeypatch):
     # And check that it's shown that way on the /-/secrets page
     response = await ds.client.get("/-/secrets", cookies=cookies)
     assert response.status_code == 200
-    expected_html = """
-    <li><strong>EXAMPLE_SECRET</a></strong> - An example secret<br>
-      <span style="font-size: 0.8 em">Set by <code>DATASETTE_SECRETS_EXAMPLE_SECRET</code></span></li>
-    """
-    assert remove_whitespace(expected_html) in remove_whitespace(response.text)
+    assert 'id="environment-secrets"' in response.text
+    assert "An example secret" in response.text
+    assert "<code>DATASETTE_SECRETS_EXAMPLE_SECRET</code>" in response.text
+    assert 'href="/-/secrets/EXAMPLE_SECRET"' not in response.text
+    assert "new-note" not in response.text
+    assert "from env" not in response.text
 
     # Finally it should still work even if the datasette_secrets table is missing
     await db.execute_write("drop table datasette_secrets")
@@ -302,27 +320,25 @@ async def test_secret_index_page(ds, register_multiple_secrets):
         },
     )
     assert response.status_code == 200
-    expected_html = """
-    <p style="margin-top: 2em">The following secrets have not been set:</p>
-    <ul>
-        <li><strong><a href="/-/secrets/OPENAI_API_KEY">OPENAI_API_KEY</a></strong>
-        -
-        <a href="https://platform.openai.com/api-keys">Get an OpenAI API key</a>
-        </li>
-        <li><strong><a href="/-/secrets/ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</a></strong>
-        - A key for Anthropic&#39;s API
-        </li>
-        <li><strong><a href="/-/secrets/OPENCAGE_API_KEY">OPENCAGE_API_KEY</a></strong>
-        - The OpenCage Geocoder,
-        <a href="https://opencagedata.com/dashboard">Get an OpenCage API key</a>
-        </li>
-        <li><strong><a href="/-/secrets/EXAMPLE_SECRET">EXAMPLE_SECRET</a></strong>
-        - An example secret
-        </li>
-    </ul>
-    """
-    assert remove_whitespace(expected_html) in remove_whitespace(response.text)
-
-
-def remove_whitespace(s):
-    return " ".join(s.split())
+    assert 'id="unset-secrets"' in response.text
+    assert 'id="saved-secrets"' not in response.text
+    assert 'id="environment-secrets"' not in response.text
+    for name in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENCAGE_API_KEY",
+        "EXAMPLE_SECRET",
+    ):
+        assert response.text.count(f'href="/-/secrets/{name}"') == 1
+    assert "Just a description but should be ignored" not in response.text
+    assert (
+        'href="https://platform.openai.com/api-keys">Get an OpenAI API key</a>'
+        in response.text
+    )
+    assert "A key for Anthropic&#39;s API" in response.text
+    assert "The OpenCage Geocoder" in response.text
+    assert (
+        'href="https://opencagedata.com/dashboard">Get an OpenCage API key</a>'
+        in response.text
+    )
+    assert "An example secret" in response.text
