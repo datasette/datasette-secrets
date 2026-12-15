@@ -159,20 +159,7 @@ def startup(datasette):
     return create_table
 
 
-async def secrets_index(datasette, request):
-    if not await datasette.allowed(
-        action="manage-secrets",
-        actor=request.actor,
-    ):
-        raise Forbidden("Permission denied")
-    all_secrets = await get_secrets(datasette)
-
-    environment_secrets = []
-    for secret in all_secrets:
-        if os.environ.get("DATASETTE_SECRETS_{}".format(secret.name)):
-            environment_secrets.append(secret)
-    environment_secrets_names = {secret.name for secret in environment_secrets}
-
+async def _saved_secrets(datasette, environment_secrets_names):
     db = get_database(datasette)
     existing_secrets_result = await db.execute(
         """
@@ -203,6 +190,27 @@ async def secrets_index(datasette, request):
                         actor.get("username") or actor.get("name") or actor.get("id")
                     )
                     secret["updated_by"] = display
+    return existing_secrets
+
+
+async def secrets_index(datasette, request):
+    if not await datasette.allowed(
+        action="manage-secrets",
+        actor=request.actor,
+    ):
+        raise Forbidden("Permission denied")
+    all_secrets = await get_secrets(datasette)
+
+    environment_secrets = []
+    for secret in all_secrets:
+        if os.environ.get("DATASETTE_SECRETS_{}".format(secret.name)):
+            environment_secrets.append(secret)
+    environment_secrets_names = {secret.name for secret in environment_secrets}
+
+    configured = get_config(datasette) is not None
+    existing_secrets = (
+        await _saved_secrets(datasette, environment_secrets_names) if configured else {}
+    )
     unset_secrets = [
         secret
         for secret in all_secrets
@@ -213,6 +221,7 @@ async def secrets_index(datasette, request):
         await datasette.render_template(
             "secrets_index.html",
             {
+                "configured": configured,
                 "existing_secrets": existing_secrets.values(),
                 "unset_secrets": unset_secrets,
                 "environment_secrets": environment_secrets,
