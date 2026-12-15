@@ -4,7 +4,7 @@ from datasette import hookimpl
 from datasette.cli import cli
 from datasette.plugins import pm
 from datasette_test import Datasette, actor_cookie
-from datasette_secrets import get_secret, Secret, startup, get_config
+from datasette_secrets import get_secret, Secret, get_config
 import pytest
 import re
 from unittest.mock import ANY
@@ -320,6 +320,7 @@ async def test_secret_index_page(ds, register_multiple_secrets):
         },
     )
     assert response.status_code == 200
+    assert "generate-encryption-key" not in response.text
     assert 'id="unset-secrets"' in response.text
     assert 'id="saved-secrets"' not in response.text
     assert 'id="environment-secrets"' not in response.text
@@ -342,3 +343,30 @@ async def test_secret_index_page(ds, register_multiple_secrets):
         in response.text
     )
     assert "An example secret" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugin_config", [{}, {"database": "missing"}])
+async def test_secret_index_without_encryption_key(
+    plugin_config, register_multiple_secrets, monkeypatch
+):
+    monkeypatch.setenv("DATASETTE_SECRETS_OPENAI_API_KEY", "example-environment-value")
+    monkeypatch.delenv("DATASETTE_SECRETS_ANTHROPIC_API_KEY", raising=False)
+    ds = Datasette(
+        plugin_config={"datasette-secrets": plugin_config},
+        permissions={"manage-secrets": {"id": "admin"}},
+    )
+    assert (await ds.client.get("/-/secrets")).status_code == 403
+    cookies = {"ds_actor": actor_cookie(ds, {"id": "admin"})}
+    response = await ds.client.get("/-/secrets", cookies=cookies)
+    assert response.status_code == 200
+    assert "encryption-key" in response.text
+    assert "datasette secrets generate-encryption-key" in response.text
+    assert 'id="environment-secrets"' in response.text
+    assert "DATASETTE_SECRETS_OPENAI_API_KEY" in response.text
+    assert "example-environment-value" not in response.text
+    assert 'id="unset-secrets"' in response.text
+    assert "DATASETTE_SECRETS_ANTHROPIC_API_KEY" in response.text
+    assert 'href="/-/secrets/ANTHROPIC_API_KEY"' not in response.text
+    assert 'id="saved-secrets"' not in response.text
+    assert "datasette_secrets" not in await get_internal_database(ds).table_names()
